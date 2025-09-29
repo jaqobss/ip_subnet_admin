@@ -4,76 +4,57 @@ namespace App\Http\Controllers;
 
 use App\Models\IpAddress;
 use App\Models\Subnet;
+use App\Services\IpAddressService;
+use App\Services\CacheService;
+use App\Http\Requests\IpAddressFilterRequest;
+use App\Http\Requests\BulkUpdateMonitoringRequest;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 
 class IpAddressController extends Controller
 {
+    public function __construct(
+        private IpAddressService $ipAddressService,
+        private CacheService $cacheService
+    ) {}
+
     /**
      * Display a listing of IP addresses
      */
-    public function index(Request $request): View
+    public function index(IpAddressFilterRequest $request): View
     {
-        $query = IpAddress::with(['subnet', 'geolocation', 'ipData', 'blacklist']);
+        try {
+            $filters = $request->getFilters();
+            $perPage = $request->get('per_page', 50);
 
-        // Apply filters
-        if ($request->filled('search')) {
-            $search = $request->get('search');
-            $query->where('ip_address', 'like', "%{$search}%");
-        }
+            // Try to get from cache first
+            $cacheKey = $request->getFilterCacheKey();
+            $ipAddresses = $this->cacheService->getIpList($cacheKey);
 
-        if ($request->filled('subnet_id')) {
-            $query->where('subnet_id', $request->get('subnet_id'));
-        }
-
-        if ($request->filled('monitored')) {
-            $query->where('is_monitored', $request->boolean('monitored'));
-        }
-
-        if ($request->filled('blacklisted')) {
-            if ($request->boolean('blacklisted')) {
-                $query->whereHas('blacklist', function ($q) {
-                    $q->where('is_listed', true);
-                });
-            } else {
-                $query->whereDoesntHave('blacklist', function ($q) {
-                    $q->where('is_listed', true);
-                });
+            if (!$ipAddresses) {
+                $ipAddresses = $this->ipAddressService->searchIpAddresses($filters, $perPage);
+                $this->cacheService->cacheIpList($cacheKey, $ipAddresses);
             }
+
+            // Get subnets for filter dropdown
+            $subnets = Subnet::select('id', 'cidr')->orderBy('cidr')->get();
+
+            return view('ip-addresses.index', compact('ipAddresses', 'subnets'));
+            
+        } catch (\Exception $e) {
+            Log::error('Error in IP address index: ' . $e->getMessage(), [
+                'filters' => $request->getFilters(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return view('ip-addresses.index')
+                ->with('error', 'Unable to load IP addresses. Please try again later.')
+                ->with('ipAddresses', collect())
+                ->with('subnets', collect());
         }
-
-        if ($request->filled('vpn_proxy')) {
-            if ($request->boolean('vpn_proxy')) {
-                $query->whereHas('ipData', function ($q) {
-                    $q->where('is_vpn', true)->orWhere('is_proxy', true);
-                });
-            }
-        }
-
-        if ($request->filled('datacenter')) {
-            if ($request->boolean('datacenter')) {
-                $query->whereHas('ipData', function ($q) {
-                    $q->where('is_datacenter', true);
-                });
-            }
-        }
-
-        // Apply sorting
-        $sortBy = $request->get('sort', 'ip_address');
-        $sortDirection = $request->get('direction', 'asc');
-        
-        $allowedSorts = ['ip_address', 'last_updated', 'created_at'];
-        if (in_array($sortBy, $allowedSorts)) {
-            $query->orderBy($sortBy, $sortDirection);
-        }
-
-        $ipAddresses = $query->paginate(50)->withQueryString();
-
-        // Get filter options
-        $subnets = Subnet::select('id', 'cidr')->orderBy('cidr')->get();
-
-        return view('ip-addresses.index', compact('ipAddresses', 'subnets'));
     }
 
     /**
@@ -81,61 +62,31 @@ class IpAddressController extends Controller
      */
     public function show(IpAddress $ipAddress): View
     {
-        $ipAddress->load([
-            'subnet',
-            'geolocation' => function ($query) {
-                $query->orderBy('created_at', 'desc');
-            },
-            'ipData' => function ($query) {
-                $query->orderBy('created_at', 'desc');
-            },
-            'blacklist' => function ($query) {
-                $query->orderBy('created_at', 'desc');
+        try {
+            // Try to get cached details first
+            $details = $this->cacheService->getIpDetails($ipAddress->id);
+            if (!$details) {
+                $details = $this->ipAddressService->getIpDetails($ipAddress);
+                $this->cacheService->cacheIpDetails($ipAddress->id, $details);
             }
-        ]);
 
-        // Get latest data by provider
-        $latestGeolocation = $ipAddress->getLatestGeolocationByProvider();
-        $latestIpData = $ipAddress->getLatestIpDataByProvider();
-
-        // Get current blacklist status
-        $currentBlacklist = $ipAddress->currentBlacklist()
-            ->where('is_listed', true)
-            ->get();
-
-        // Calculate statistics
-        $stats = [
-            'has_location_mismatch' => $ipAddress->hasLocationMismatch(),
-            'is_blacklisted' => $ipAddress->isBlacklisted(),
-            'is_vpn_or_proxy' => $ipAddress->isVpnOrProxy(),
-            'is_datacenter' => $ipAddress->isDatacenter(),
-            'total_providers' => count(array_unique(array_merge(
-                array_keys($latestGeolocation),
-                array_keys($latestIpData)
-            ))),
-            'blacklist_count' => $currentBlacklist->count(),
-        ];
-
-        // Get threat level from latest data
-        $threatLevel = 'Unknown';
-        $threatScore = null;
-        foreach ($latestIpData as $data) {
-            if ($data->threat_score) {
-                $threatScore = $data->threat_score;
-                $threatLevel = $data->threat_level;
-                break;
-            }
+            return view('ip-addresses.show', $details);
+            
+        } catch (ModelNotFoundException $e) {
+            Log::warning('IP address not found', ['ip_id' => $ipAddress->id ?? 'unknown']);
+            
+            return redirect()->route('ip-addresses.index')
+                ->withErrors(['error' => 'IP address not found.']);
+                
+        } catch (\Exception $e) {
+            Log::error('Error showing IP address: ' . $e->getMessage(), [
+                'ip_id' => $ipAddress->id ?? 'unknown',
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return redirect()->route('ip-addresses.index')
+                ->withErrors(['error' => 'Unable to load IP address details. Please try again later.']);
         }
-        $stats['threat_level'] = $threatLevel;
-        $stats['threat_score'] = $threatScore;
-
-        return view('ip-addresses.show', compact(
-            'ipAddress',
-            'latestGeolocation',
-            'latestIpData',
-            'currentBlacklist',
-            'stats'
-        ));
     }
 
     /**
@@ -268,22 +219,44 @@ class IpAddressController extends Controller
     /**
      * Bulk update monitoring status for multiple IPs
      */
-    public function bulkUpdateMonitoring(Request $request): JsonResponse
+    public function bulkUpdateMonitoring(BulkUpdateMonitoringRequest $request): JsonResponse
     {
-        $validated = $request->validate([
-            'ip_ids' => 'required|array',
-            'ip_ids.*' => 'exists:ip_addresses,id',
-            'is_monitored' => 'required|boolean',
-        ]);
+        try {
+            $ipIds = $request->getIpIds();
+            $isMonitored = $request->getMonitoringStatus();
+            
+            $updated = $this->ipAddressService->bulkUpdateMonitoringStatus($ipIds, $isMonitored);
+            
+            // Clear related caches
+            foreach ($ipIds as $ipId) {
+                $this->cacheService->invalidateIpCaches($ipId);
+            }
+            $this->cacheService->clearSearchCaches();
+            $this->cacheService->clearDashboardCaches();
+            
+            Log::info('Bulk monitoring status update completed', [
+                'ip_count' => count($ipIds),
+                'is_monitored' => $isMonitored,
+                'updated_count' => $updated
+            ]);
 
-        $updated = IpAddress::whereIn('id', $validated['ip_ids'])
-            ->update(['is_monitored' => $validated['is_monitored']]);
-
-        return response()->json([
-            'success' => true,
-            'message' => "Updated monitoring status for {$updated} IP addresses.",
-            'updated_count' => $updated,
-        ]);
+            return response()->json([
+                'success' => true,
+                'message' => "Updated monitoring status for {$updated} IP addresses.",
+                'updated_count' => $updated,
+            ]);
+            
+        } catch (\Exception $e) {
+            Log::error('Error in bulk monitoring update: ' . $e->getMessage(), [
+                'request_data' => $request->validated(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to update monitoring status. Please try again.',
+            ], 500);
+        }
     }
 
     /**
@@ -291,25 +264,24 @@ class IpAddressController extends Controller
      */
     public function search(Request $request): JsonResponse
     {
-        $query = $request->get('q', '');
-        
-        if (strlen($query) < 3) {
-            return response()->json([]);
+        try {
+            $query = $request->get('q', '');
+            
+            if (strlen($query) < 3) {
+                return response()->json([]);
+            }
+
+            $results = $this->ipAddressService->searchForAutocomplete($query, 10);
+
+            return response()->json($results);
+            
+        } catch (\Exception $e) {
+            Log::error('Error in IP address search: ' . $e->getMessage(), [
+                'query' => $request->get('q'),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return response()->json([], 500);
         }
-
-        $results = IpAddress::where('ip_address', 'like', "%{$query}%")
-            ->with('subnet:id,cidr')
-            ->limit(10)
-            ->get()
-            ->map(function ($ip) {
-                return [
-                    'id' => $ip->id,
-                    'ip_address' => $ip->ip_address,
-                    'subnet' => $ip->subnet->cidr,
-                    'is_monitored' => $ip->is_monitored,
-                ];
-            });
-
-        return response()->json($results);
     }
 }
