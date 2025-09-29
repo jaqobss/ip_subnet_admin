@@ -4,74 +4,78 @@ namespace App\Http\Controllers;
 
 use App\Models\Subnet;
 use App\Models\IpAddress;
+use App\Services\SubnetService;
+use App\Services\CacheService;
+use App\Http\Requests\StoreSubnetRequest;
+use App\Http\Requests\UpdateSubnetRequest;
 use Illuminate\Http\Request;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\View\View;
-use Illuminate\Validation\Rule;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 
 class SubnetController extends Controller
 {
+    public function __construct(
+        private SubnetService $subnetService,
+        private CacheService $cacheService
+    ) {}
+
     /**
      * Display a listing of subnets with statistics
      */
     public function index(Request $request): View
     {
-        $query = Subnet::with(['ipAddresses' => function ($query) {
-            $query->where('is_monitored', true);
-        }]);
-
-        // Apply filters
-        if ($request->filled('search')) {
-            $search = $request->get('search');
-            $query->where(function ($q) use ($search) {
-                $q->where('cidr', 'like', "%{$search}%")
-                  ->orWhere('expected_country', 'like', "%{$search}%")
-                  ->orWhere('expected_region', 'like', "%{$search}%")
-                  ->orWhere('expected_city', 'like', "%{$search}%")
-                  ->orWhere('description', 'like', "%{$search}%");
-            });
-        }
-
-        if ($request->filled('country')) {
-            $query->where('expected_country', $request->get('country'));
-        }
-
-        if ($request->filled('active')) {
-            $query->where('is_active', $request->boolean('active'));
-        }
-
-        // Apply sorting
-        $sortBy = $request->get('sort', 'cidr');
-        $sortDirection = $request->get('direction', 'asc');
-        
-        $allowedSorts = ['cidr', 'expected_country', 'expected_region', 'created_at', 'updated_at'];
-        if (in_array($sortBy, $allowedSorts)) {
-            $query->orderBy($sortBy, $sortDirection);
-        }
-
-        $subnets = $query->paginate(20)->withQueryString();
-
-        // Calculate statistics for each subnet
-        foreach ($subnets as $subnet) {
-            $subnet->stats = [
-                'total_ips' => $subnet->monitoredIpAddresses()->count(),
-                'location_mismatch_percentage' => $subnet->getLocationMismatchPercentage(),
-                'blacklisted_percentage' => $subnet->getBlacklistedPercentage(),
-                'vpn_proxy_percentage' => $subnet->getVpnProxyPercentage(),
-                'datacenter_percentage' => $subnet->getDatacenterPercentage(),
-                'last_updated' => $subnet->ipAddresses()
-                    ->whereNotNull('last_updated')
-                    ->max('last_updated'),
+        try {
+            $filters = [
+                'search' => $request->get('search'),
+                'country' => $request->get('country'),
+                'active' => $request->filled('active') ? $request->boolean('active') : null,
+                'sort' => $request->get('sort', 'cidr'),
+                'direction' => $request->get('direction', 'asc'),
             ];
+
+            // Try to get from cache first
+            $cacheKey = $this->cacheService->generateCacheKey('subnet_list', $filters);
+            $subnets = $this->cacheService->getSubnetList($cacheKey);
+
+            if (!$subnets) {
+                $subnets = $this->subnetService->searchSubnets($filters, 20);
+                
+                // Add statistics for each subnet
+                foreach ($subnets as $subnet) {
+                    $cachedStats = $this->cacheService->getSubnetStats($subnet->id);
+                    if ($cachedStats) {
+                        $subnet->stats = $cachedStats;
+                    } else {
+                        $subnet->stats = $this->subnetService->getSubnetStatistics($subnet);
+                        $this->cacheService->cacheSubnetStats($subnet->id, $subnet->stats);
+                    }
+                }
+
+                $this->cacheService->cacheSubnetList($cacheKey, $subnets);
+            }
+
+            // Get countries for filter dropdown
+            $countries = $this->cacheService->getCountryList();
+            if (!$countries) {
+                $countries = $this->subnetService->getAvailableCountries()->toArray();
+                $this->cacheService->cacheCountryList($countries);
+            }
+
+            return view('subnets.index', compact('subnets', 'countries'));
+            
+        } catch (\Exception $e) {
+            Log::error('Error in subnet index: ' . $e->getMessage(), [
+                'request' => $request->all(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return view('subnets.index')
+                ->with('error', 'Unable to load subnets. Please try again later.')
+                ->with('subnets', collect())
+                ->with('countries', collect());
         }
-
-        // Get filter options
-        $countries = Subnet::select('expected_country')
-            ->distinct()
-            ->orderBy('expected_country')
-            ->pluck('expected_country');
-
-        return view('subnets.index', compact('subnets', 'countries'));
     }
 
     /**
@@ -85,25 +89,40 @@ class SubnetController extends Controller
     /**
      * Store a newly created subnet in storage
      */
-    public function store(Request $request): RedirectResponse
+    public function store(StoreSubnetRequest $request): RedirectResponse
     {
-        $validated = $request->validate([
-            'cidr' => 'required|string|unique:subnets,cidr',
-            'expected_country' => 'required|string|size:2',
-            'expected_region' => 'required|string|max:10',
-            'expected_city' => 'nullable|string|max:100',
-            'expected_postal_code' => 'nullable|string|max:20',
-            'description' => 'nullable|string|max:1000',
-            'is_active' => 'boolean',
-        ]);
-
-        $subnet = Subnet::create($validated);
-
-        // Generate IP addresses for the subnet
-        $this->generateIpAddresses($subnet);
-
-        return redirect()->route('subnets.index')
-            ->with('success', 'Subnet created successfully and IP addresses generated.');
+        try {
+            $subnet = $this->subnetService->createSubnet($request->validated());
+            
+            // Clear related caches
+            $this->cacheService->clearSearchCaches();
+            $this->cacheService->clearDashboardCaches();
+            
+            Log::info('Subnet created successfully', ['subnet_id' => $subnet->id, 'cidr' => $subnet->cidr]);
+            
+            return redirect()->route('subnets.index')
+                ->with('success', 'Subnet created successfully and IP addresses generated.');
+                
+        } catch (\InvalidArgumentException $e) {
+            Log::warning('Invalid subnet creation attempt', [
+                'data' => $request->validated(),
+                'error' => $e->getMessage()
+            ]);
+            
+            return back()
+                ->withInput()
+                ->withErrors(['cidr' => $e->getMessage()]);
+                
+        } catch (\Exception $e) {
+            Log::error('Error creating subnet: ' . $e->getMessage(), [
+                'data' => $request->validated(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return back()
+                ->withInput()
+                ->withErrors(['error' => 'Failed to create subnet. Please try again.']);
+        }
     }
 
     /**
@@ -111,65 +130,47 @@ class SubnetController extends Controller
      */
     public function show(Subnet $subnet): View
     {
-        $subnet->load([
-            'ipAddresses' => function ($query) {
-                $query->where('is_monitored', true)
-                      ->with(['geolocation', 'ipData', 'blacklist']);
+        try {
+            // Try to get cached statistics first
+            $stats = $this->cacheService->getSubnetStats($subnet->id);
+            if (!$stats) {
+                $stats = $this->subnetService->getSubnetStatistics($subnet);
+                $this->cacheService->cacheSubnetStats($subnet->id, $stats);
             }
-        ]);
 
-        // Calculate detailed statistics
-        $stats = [
-            'total_ips' => $subnet->monitoredIpAddresses()->count(),
-            'location_mismatch_count' => 0,
-            'blacklisted_count' => 0,
-            'vpn_proxy_count' => 0,
-            'datacenter_count' => 0,
-            'threat_count' => 0,
-            'last_updated' => null,
-        ];
+            // Get performance metrics
+            $performanceMetrics = $this->cacheService->getPerformanceMetrics($subnet->id);
+            if (!$performanceMetrics) {
+                $performanceMetrics = $this->subnetService->getPerformanceMetrics($subnet);
+                $this->cacheService->cachePerformanceMetrics($subnet->id, $performanceMetrics);
+            }
 
-        foreach ($subnet->ipAddresses as $ip) {
-            if ($ip->hasLocationMismatch()) {
-                $stats['location_mismatch_count']++;
-            }
-            if ($ip->isBlacklisted()) {
-                $stats['blacklisted_count']++;
-            }
-            if ($ip->isVpnOrProxy()) {
-                $stats['vpn_proxy_count']++;
-            }
-            if ($ip->isDatacenter()) {
-                $stats['datacenter_count']++;
-            }
+            // Load subnet with relationships for display
+            $subnet->load([
+                'ipAddresses' => function ($query) {
+                    $query->where('is_monitored', true)
+                          ->with(['geolocation', 'ipData', 'blacklist'])
+                          ->limit(50); // Limit for performance
+                }
+            ]);
+
+            return view('subnets.show', compact('subnet', 'stats', 'performanceMetrics'));
             
-            // Check for threat indicators
-            $latestData = $ip->latestIpData()->first();
-            if ($latestData && ($latestData->is_threat || ($latestData->threat_score && $latestData->threat_score >= 40))) {
-                $stats['threat_count']++;
-            }
-
-            if ($ip->last_updated && (!$stats['last_updated'] || $ip->last_updated > $stats['last_updated'])) {
-                $stats['last_updated'] = $ip->last_updated;
-            }
+        } catch (ModelNotFoundException $e) {
+            Log::warning('Subnet not found', ['subnet_id' => $subnet->id ?? 'unknown']);
+            
+            return redirect()->route('subnets.index')
+                ->withErrors(['error' => 'Subnet not found.']);
+                
+        } catch (\Exception $e) {
+            Log::error('Error showing subnet: ' . $e->getMessage(), [
+                'subnet_id' => $subnet->id ?? 'unknown',
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return redirect()->route('subnets.index')
+                ->withErrors(['error' => 'Unable to load subnet details. Please try again later.']);
         }
-
-        // Calculate percentages
-        if ($stats['total_ips'] > 0) {
-            $stats['location_mismatch_percentage'] = ($stats['location_mismatch_count'] / $stats['total_ips']) * 100;
-            $stats['blacklisted_percentage'] = ($stats['blacklisted_count'] / $stats['total_ips']) * 100;
-            $stats['vpn_proxy_percentage'] = ($stats['vpn_proxy_count'] / $stats['total_ips']) * 100;
-            $stats['datacenter_percentage'] = ($stats['datacenter_count'] / $stats['total_ips']) * 100;
-            $stats['threat_percentage'] = ($stats['threat_count'] / $stats['total_ips']) * 100;
-        } else {
-            $stats['location_mismatch_percentage'] = 0;
-            $stats['blacklisted_percentage'] = 0;
-            $stats['vpn_proxy_percentage'] = 0;
-            $stats['datacenter_percentage'] = 0;
-            $stats['threat_percentage'] = 0;
-        }
-
-        return view('subnets.show', compact('subnet', 'stats'));
     }
 
     /**
@@ -183,22 +184,51 @@ class SubnetController extends Controller
     /**
      * Update the specified subnet in storage
      */
-    public function update(Request $request, Subnet $subnet): RedirectResponse
+    public function update(UpdateSubnetRequest $request, Subnet $subnet): RedirectResponse
     {
-        $validated = $request->validate([
-            'cidr' => ['required', 'string', Rule::unique('subnets')->ignore($subnet->id)],
-            'expected_country' => 'required|string|size:2',
-            'expected_region' => 'required|string|max:10',
-            'expected_city' => 'nullable|string|max:100',
-            'expected_postal_code' => 'nullable|string|max:20',
-            'description' => 'nullable|string|max:1000',
-            'is_active' => 'boolean',
-        ]);
-
-        $subnet->update($validated);
-
-        return redirect()->route('subnets.show', $subnet)
-            ->with('success', 'Subnet updated successfully.');
+        try {
+            $updatedSubnet = $this->subnetService->updateSubnet($subnet, $request->validated());
+            
+            // Clear related caches
+            $this->cacheService->invalidateSubnetCaches($subnet->id);
+            $this->cacheService->clearSearchCaches();
+            $this->cacheService->clearDashboardCaches();
+            
+            $message = 'Subnet updated successfully.';
+            if ($request->hasCidrChanged()) {
+                $message .= ' IP addresses have been regenerated due to CIDR change.';
+            }
+            
+            Log::info('Subnet updated successfully', [
+                'subnet_id' => $subnet->id,
+                'cidr_changed' => $request->hasCidrChanged()
+            ]);
+            
+            return redirect()->route('subnets.show', $updatedSubnet)
+                ->with('success', $message);
+                
+        } catch (\InvalidArgumentException $e) {
+            Log::warning('Invalid subnet update attempt', [
+                'subnet_id' => $subnet->id,
+                'data' => $request->validated(),
+                'error' => $e->getMessage()
+            ]);
+            
+            return back()
+                ->withInput()
+                ->withErrors(['cidr' => $e->getMessage()]);
+                
+        } catch (\Exception $e) {
+            Log::error('Error updating subnet: ' . $e->getMessage(), [
+                'subnet_id' => $subnet->id,
+                'data' => $request->validated(),
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return back()
+                ->withInput()
+                ->withErrors(['error' => 'Failed to update subnet. Please try again.']);
+        }
     }
 
     /**
@@ -206,42 +236,28 @@ class SubnetController extends Controller
      */
     public function destroy(Subnet $subnet): RedirectResponse
     {
-        $subnet->delete();
-
-        return redirect()->route('subnets.index')
-            ->with('success', 'Subnet deleted successfully.');
-    }
-
-    /**
-     * Generate IP addresses for a subnet
-     */
-    private function generateIpAddresses(Subnet $subnet): void
-    {
-        // Parse CIDR notation
-        [$network, $prefixLength] = explode('/', $subnet->cidr);
-        
-        // For now, we'll generate a sample of IPs rather than all possible IPs
-        // This is more practical for large subnets
-        $sampleSize = min(254, pow(2, 32 - (int)$prefixLength) - 2); // Exclude network and broadcast
-        
-        if ($sampleSize > 1000) {
-            $sampleSize = 100; // Limit to 100 IPs for very large subnets
-        }
-
-        $networkLong = ip2long($network);
-        $hostBits = 32 - (int)$prefixLength;
-        
-        for ($i = 1; $i <= $sampleSize; $i++) {
-            $ipLong = $networkLong + $i;
-            $ipAddress = long2ip($ipLong);
+        try {
+            $subnetCidr = $subnet->cidr;
+            $this->subnetService->deleteSubnet($subnet);
             
-            if ($ipAddress && filter_var($ipAddress, FILTER_VALIDATE_IP)) {
-                IpAddress::create([
-                    'subnet_id' => $subnet->id,
-                    'ip_address' => $ipAddress,
-                    'is_monitored' => true,
-                ]);
-            }
+            // Clear related caches
+            $this->cacheService->invalidateSubnetCaches($subnet->id);
+            $this->cacheService->clearSearchCaches();
+            $this->cacheService->clearDashboardCaches();
+            
+            Log::info('Subnet deleted successfully', ['subnet_cidr' => $subnetCidr]);
+            
+            return redirect()->route('subnets.index')
+                ->with('success', 'Subnet deleted successfully.');
+                
+        } catch (\Exception $e) {
+            Log::error('Error deleting subnet: ' . $e->getMessage(), [
+                'subnet_id' => $subnet->id,
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return back()
+                ->withErrors(['error' => 'Failed to delete subnet. Please try again.']);
         }
     }
 
@@ -250,13 +266,30 @@ class SubnetController extends Controller
      */
     public function regenerateIps(Subnet $subnet): RedirectResponse
     {
-        // Delete existing IP addresses
-        $subnet->ipAddresses()->delete();
-        
-        // Generate new ones
-        $this->generateIpAddresses($subnet);
-
-        return redirect()->route('subnets.show', $subnet)
-            ->with('success', 'IP addresses regenerated successfully.');
+        try {
+            $generatedCount = $this->subnetService->regenerateIpAddresses($subnet);
+            
+            // Clear related caches
+            $this->cacheService->invalidateSubnetCaches($subnet->id);
+            $this->cacheService->clearSearchCaches();
+            $this->cacheService->clearDashboardCaches();
+            
+            Log::info('IP addresses regenerated successfully', [
+                'subnet_id' => $subnet->id,
+                'generated_count' => $generatedCount
+            ]);
+            
+            return redirect()->route('subnets.show', $subnet)
+                ->with('success', "IP addresses regenerated successfully. Generated {$generatedCount} IP addresses.");
+                
+        } catch (\Exception $e) {
+            Log::error('Error regenerating IP addresses: ' . $e->getMessage(), [
+                'subnet_id' => $subnet->id,
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            return back()
+                ->withErrors(['error' => 'Failed to regenerate IP addresses. Please try again.']);
+        }
     }
 }
