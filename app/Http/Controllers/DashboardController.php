@@ -7,30 +7,71 @@ use App\Models\IpAddress;
 use App\Models\Geolocation;
 use App\Models\IpData;
 use App\Models\Blacklist;
+use App\Services\IpAddressService;
+use App\Services\SubnetService;
+use App\Services\CacheService;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Carbon\Carbon;
 
 class DashboardController extends Controller
 {
+    public function __construct(
+        private IpAddressService $ipAddressService,
+        private SubnetService $subnetService,
+        private CacheService $cacheService
+    ) {}
+
     /**
      * Display the admin dashboard with overview statistics
      */
     public function index(): View
     {
-        // Basic counts
-        $totalSubnets = Subnet::where('is_active', true)->count();
-        $totalIps = IpAddress::where('is_monitored', true)->count();
-        $totalBlacklisted = IpAddress::whereHas('blacklist', function ($query) {
-            $query->where('is_listed', true);
-        })->distinct()->count();
+        try {
+            // Try to get cached dashboard stats
+            $dashboardStats = $this->cacheService->getDashboardStats();
+            
+            if (!$dashboardStats) {
+                $dashboardStats = $this->generateDashboardStats();
+                $this->cacheService->cacheDashboardStats($dashboardStats);
+            }
 
-        // Recent activity
-        $recentlyUpdated = IpAddress::where('is_monitored', true)
+            return view('dashboard', $dashboardStats);
+            
+        } catch (\Exception $e) {
+            Log::error('Error loading dashboard: ' . $e->getMessage(), [
+                'trace' => $e->getTraceAsString()
+            ]);
+            
+            // Return basic dashboard with error message
+            return view('dashboard')
+                ->with('error', 'Unable to load dashboard statistics. Please try again later.')
+                ->with($this->getBasicStats());
+        }
+    }
+
+    /**
+     * Generate comprehensive dashboard statistics
+     */
+    private function generateDashboardStats(): array
+    {
+        // Basic counts with improved queries
+        $totalSubnets = Subnet::active()->count();
+        $totalIps = IpAddress::monitored()->count();
+        $totalBlacklisted = IpAddress::blacklisted()->distinct()->count();
+
+        // Get IP address dashboard stats from service
+        $ipStats = $this->ipAddressService->getDashboardStats();
+        
+        // Recent activity with optimized query
+        $recentlyUpdated = IpAddress::monitored()
             ->whereNotNull('last_updated')
+            ->with('subnet:id,cidr')
             ->orderBy('last_updated', 'desc')
             ->limit(10)
-            ->with('subnet')
             ->get();
 
         // Top problematic subnets
@@ -254,5 +295,159 @@ class DashboardController extends Controller
         }
 
         return response()->json($data);
+    }
+
+    /**
+     * Get basic stats for fallback
+     */
+    private function getBasicStats(): array
+    {
+        try {
+            return [
+                'totalSubnets' => Subnet::active()->count(),
+                'totalIps' => IpAddress::monitored()->count(),
+                'totalBlacklisted' => 0,
+                'recentlyUpdated' => collect(),
+                'problematicSubnets' => collect(),
+                'geographicDistribution' => collect(),
+                'providerStats' => ['geolocation' => collect(), 'data' => collect()],
+                'threatStats' => (object) ['total' => 0, 'avg_score' => 0, 'critical' => 0, 'high' => 0, 'medium' => 0, 'low' => 0],
+                'securityFlags' => (object) ['bot_count' => 0, 'tor_count' => 0, 'vpn_count' => 0, 'proxy_count' => 0, 'datacenter_count' => 0, 'threat_count' => 0],
+                'dnsblStats' => collect(),
+                'dataFreshness' => [
+                    'geolocation' => ['last_24h' => 0, 'last_week' => 0, 'last_month' => 0],
+                    'ip_data' => ['last_24h' => 0, 'last_week' => 0, 'last_month' => 0],
+                    'blacklist' => ['last_24h' => 0, 'last_week' => 0, 'last_month' => 0],
+                ],
+            ];
+        } catch (\Exception $e) {
+            Log::error('Error generating basic stats: ' . $e->getMessage());
+            return [];
+        }
+    }
+
+    /**
+     * Get performance metrics for dashboard
+     */
+    public function performanceMetrics(): JsonResponse
+    {
+        try {
+            $metrics = [
+                'system_health' => $this->getSystemHealthMetrics(),
+                'data_quality' => $this->getDataQualityMetrics(),
+                'processing_stats' => $this->getProcessingStats(),
+            ];
+
+            return response()->json($metrics);
+            
+        } catch (\Exception $e) {
+            Log::error('Error getting performance metrics: ' . $e->getMessage());
+            return response()->json(['error' => 'Unable to load performance metrics'], 500);
+        }
+    }
+
+    /**
+     * Get system health metrics
+     */
+    private function getSystemHealthMetrics(): array
+    {
+        $totalIps = IpAddress::monitored()->count();
+        $staleIps = IpAddress::staleData(7)->count();
+        $activeSubnets = Subnet::active()->count();
+        $recentActivity = IpAddress::where('last_updated', '>=', Carbon::now()->subHours(24))->count();
+
+        return [
+            'health_score' => $totalIps > 0 ? max(0, 100 - (($staleIps / $totalIps) * 100)) : 100,
+            'data_freshness' => $totalIps > 0 ? (($totalIps - $staleIps) / $totalIps) * 100 : 100,
+            'activity_level' => $totalIps > 0 ? ($recentActivity / $totalIps) * 100 : 0,
+            'subnet_coverage' => $activeSubnets,
+            'monitoring_ratio' => $totalIps > 0 ? (IpAddress::monitored()->count() / IpAddress::count()) * 100 : 0,
+        ];
+    }
+
+    /**
+     * Get data quality metrics
+     */
+    private function getDataQualityMetrics(): array
+    {
+        $totalIps = IpAddress::monitored()->count();
+        
+        if ($totalIps === 0) {
+            return [
+                'completeness' => 0,
+                'accuracy' => 0,
+                'consistency' => 0,
+                'coverage' => 0,
+            ];
+        }
+
+        $withGeolocation = IpAddress::monitored()->whereHas('geolocation')->count();
+        $withIpData = IpAddress::monitored()->whereHas('ipData')->count();
+        $withBlacklistCheck = IpAddress::monitored()->whereHas('blacklist')->count();
+        $locationMatches = IpAddress::monitored()->whereDoesntHave('geolocation', function ($q) {
+            $q->whereHas('ipAddress.subnet', function ($sq) {
+                $sq->whereRaw('geolocation.country != subnets.expected_country');
+            });
+        })->count();
+
+        return [
+            'completeness' => (($withGeolocation + $withIpData + $withBlacklistCheck) / ($totalIps * 3)) * 100,
+            'accuracy' => $totalIps > 0 ? ($locationMatches / $totalIps) * 100 : 100,
+            'consistency' => $withGeolocation > 0 ? ($locationMatches / $withGeolocation) * 100 : 100,
+            'coverage' => [
+                'geolocation' => ($withGeolocation / $totalIps) * 100,
+                'ip_data' => ($withIpData / $totalIps) * 100,
+                'blacklist' => ($withBlacklistCheck / $totalIps) * 100,
+            ],
+        ];
+    }
+
+    /**
+     * Get processing statistics
+     */
+    private function getProcessingStats(): array
+    {
+        $last24h = Carbon::now()->subDay();
+        $lastWeek = Carbon::now()->subWeek();
+
+        return [
+            'recent_processing' => [
+                'geolocation_updates' => Geolocation::where('created_at', '>=', $last24h)->count(),
+                'ip_data_updates' => IpData::where('created_at', '>=', $last24h)->count(),
+                'blacklist_checks' => Blacklist::where('last_checked_at', '>=', $last24h)->count(),
+            ],
+            'weekly_trends' => [
+                'geolocation_growth' => Geolocation::where('created_at', '>=', $lastWeek)->count(),
+                'ip_data_growth' => IpData::where('created_at', '>=', $lastWeek)->count(),
+                'blacklist_growth' => Blacklist::where('created_at', '>=', $lastWeek)->count(),
+            ],
+            'error_rates' => [
+                'failed_lookups' => 0, // This would need to be tracked in a separate table
+                'timeout_rate' => 0,   // This would need to be tracked in a separate table
+            ],
+        ];
+    }
+
+    /**
+     * Clear dashboard cache
+     */
+    public function clearCache(): JsonResponse
+    {
+        try {
+            $this->cacheService->clearDashboardCaches();
+            
+            return response()->json([
+                'success' => true,
+                'message' => 'Dashboard cache cleared successfully.',
+            ]);
+            
+        } catch (\Exception $e) {
+            Log::error('Error clearing dashboard cache: ' . $e->getMessage());
+            
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to clear dashboard cache.',
+            ], 500);
+        }
     }
 }
