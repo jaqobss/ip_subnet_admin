@@ -9,37 +9,58 @@ class Kernel extends ConsoleKernel
 {
     /**
      * Define the application's command schedule.
-     *
-     * @param  \Illuminate\Console\Scheduling\Schedule  $schedule
-     * @return void
      */
-    protected function schedule(Schedule $schedule)
+    protected function schedule(Schedule $schedule): void
     {
-        // Download and process DB-IP data daily at 2 AM
-        $schedule->command('ip:process-dbip --download')
-            ->dailyAt('02:00')
+        // Data processing commands
+        $schedule->command('ip:process-dbip')
+            ->daily()
+            ->at('02:00')
             ->withoutOverlapping()
             ->runInBackground();
 
-        // Process IP-API data every 6 hours
         $schedule->command('ip:process-ipapi')
             ->everySixHours()
             ->withoutOverlapping()
             ->runInBackground();
 
-        // Check DNSBL status every 12 hours
         $schedule->command('ip:process-dnsbl')
             ->twiceDaily(6, 18)
             ->withoutOverlapping()
             ->runInBackground();
+
+        // Cache management
+        $schedule->command('cache:warmup --stats-only')
+            ->hourly()
+            ->withoutOverlapping();
+
+        $schedule->command('cache:warmup')
+            ->daily()
+            ->at('01:00')
+            ->withoutOverlapping();
+
+        // System maintenance
+        $schedule->command('system:health-check')
+            ->everyFifteenMinutes()
+            ->withoutOverlapping();
+
+        // Log cleanup
+        $schedule->command('log:clear')
+            ->weekly()
+            ->sundays()
+            ->at('03:00');
+
+        // Database optimization
+        $schedule->command('db:optimize')
+            ->weekly()
+            ->sundays()
+            ->at('04:00');
     }
 
     /**
      * Register the commands for the application.
-     *
-     * @return void
      */
-    protected function commands()
+    protected function commands(): void
     {
         $this->load(__DIR__.'/Commands');
 
