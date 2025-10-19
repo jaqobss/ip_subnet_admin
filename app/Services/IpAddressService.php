@@ -10,6 +10,7 @@ use App\Models\Blacklist;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Log;
 
 class IpAddressService
 {

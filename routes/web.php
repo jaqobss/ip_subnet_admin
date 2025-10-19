@@ -20,6 +20,8 @@ use App\Http\Controllers\IpAddressController;
 Route::get('/', [DashboardController::class, 'index'])->name('dashboard');
 Route::get('/dashboard/stats', [DashboardController::class, 'stats'])->name('dashboard.stats');
 Route::get('/dashboard/chart-data', [DashboardController::class, 'chartData'])->name('dashboard.chart-data');
+Route::get('/dashboard/performance-metrics', [DashboardController::class, 'performanceMetrics'])->name('dashboard.performance-metrics');
+Route::post('/dashboard/clear-cache', [DashboardController::class, 'clearCache'])->name('dashboard.clear-cache');
 
 // Subnets
 Route::resource('subnets', SubnetController::class);
